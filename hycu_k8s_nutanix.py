@@ -628,7 +628,7 @@ def save_config(updates, source="internal"):
 
 # Version horodatée de la build (format AAAAMMJJ-HHMM). À incrémenter à chaque
 # changement notable du programme ; affichée dans l'en-tête de l'interface.
-VERSION = "20261012-0530"
+VERSION = "20261130-1200"
 
 # Jeton anti-CSRF généré au démarrage, injecté dans la page et exigé sur les POST.
 CSRF_TOKEN = secrets.token_urlsafe(32)
@@ -5731,6 +5731,7 @@ def _execute_restore_locked(payload, log=None):
     # 5. Vérification finale (réelle) — contrôle anti mauvais-volume : le PVC doit être
     #    lié au PV portant le volumeHandle ATTENDU. Une incohérence est un ÉCHEC.
     mism = []
+    policy_failed = []
     if not dry and not aborted:
         v = action_verify(ns)
         vh_by_pvc = {p["name"]: p.get("volume_handle") for p in v.get("pvcs", [])}
@@ -5756,6 +5757,9 @@ def _execute_restore_locked(payload, log=None):
                               "-p", json.dumps({"spec": {"persistentVolumeReclaimPolicy": pol}})],
                              dry=False, label="PV %s: original reclaim policy (%s) restored" % (r["new_pv_name"], pol))
                 log.append(pr)
+                if not pr["ok"]:
+                    policy_failed.append("kubectl patch pv %s --type=merge -p "
+                                         "'{\"spec\":{\"persistentVolumeReclaimPolicy\":\"%s\"}}'" % (r["new_pv_name"], pol))
 
     # Verdict fondé sur les SIGNAUX réels de la séquence (abandon, mauvais volumeHandle),
     # jamais sur un repli de tout le journal : le préflight y écrit des contrôles
@@ -5783,8 +5787,12 @@ def _execute_restore_locked(payload, log=None):
         err = "Sequence aborted at step: %s. Nothing else was changed." % (abort_detail or "unknown")
     elif mism:
         err = "Unexpected volumeHandle after the restore: " + "; ".join(mism)
+    # Restauration réussie mais PV resté en Retain : sans danger pour les données, mais le
+    # VG ne serait plus supprimé avec le PVC -> l'opérateur doit le savoir.
+    warnings = ([("Restore OK, but the original reclaim policy could not be set back (the PV stays in "
+                  "Retain): " + "; ".join(policy_failed))] if policy_failed else [])
     return {"ok": ok_all, "error": err, "dry": dry, "aborted": aborted, "log": log,
-            "preflight": checks, "reprotect": reprotect}
+            "preflight": checks, "reprotect": reprotect, "warnings": warnings}
 
 
 def action_verify(ns):
@@ -6868,8 +6876,10 @@ def _write_text_private(path, text):
 def action_save_credentials(payload):
     """Chiffre les identifiants de session courants dans hycu_secrets.enc."""
     pw = payload.get("passphrase") or ""
-    if len(pw) < 8:
-        return {"ok": False, "error": "Choose a passphrase of at least 8 characters."}
+    # Aucune règle de longueur ni de complexité : l'utilisateur choisit librement ; seule
+    # une phrase vide est refusée (le coffre ne serait protégé par rien).
+    if not pw:
+        return {"ok": False, "error": "Enter a passphrase."}
     with CRED_LOCK:
         creds = {k: v for k, v in SESSION_CREDS.items() if v}
     # Clusters Kubernetes ajoutés depuis l'interface : leur kubeconfig est un secret,
@@ -9991,6 +10001,7 @@ def action_clone_app(payload, log=None):
                                          "(HYCU overwrites the folder)." % (p["pvc"], p["nfs_folder"], detail)}
         # Dépendances (Secrets/ConfigMaps/SA/Services) AVANT les workloads. On NE
         # remplace PAS une dépendance déjà présente dans la cible (ne rien écraser).
+        dep_failed = None
         for o in dep_manifests:
             k = (o.get("kind") or "").lower()
             nm = o["metadata"]["name"]
@@ -10001,8 +10012,14 @@ def action_clone_app(payload, log=None):
                                 "label": "%s %s already present — kept" % (o.get("kind"), nm),
                                 "stdout": "Not overwritten (the existing version of “%s” is kept)." % target_ns})
                     continue
-            log.append(_apply_manifest(o, "clonedep_%s_%s" % (k, nm), dry,
-                                       "Cloned dependency %s %s/%s" % (o.get("kind"), target_ns, nm)))
+            rd = _apply_manifest(o, "clonedep_%s_%s" % (k, nm), dry,
+                                 "Cloned dependency %s %s/%s" % (o.get("kind"), target_ns, nm))
+            log.append(rd)
+            # Une dépendance refusée (Secret, ConfigMap…) ferait démarrer l'application
+            # copiée sur une config incomplète : échec AVANT toute création de PV/PVC.
+            if not (rd["ok"] or rd["dry"]):
+                dep_failed = "%s %s" % (o.get("kind"), nm)
+                break
         # Arrêt coopératif : après les phases HYCU, avant PV/PVC/workloads (relançable).
         if not dry and _op_cancel_requested():
             return {"ok": False, "aborted": True, "log": log, "warnings": warnings, "preview": preview,
@@ -10010,8 +10027,8 @@ def action_clone_app(payload, log=None):
                              "the copy again to finish it, or delete that namespace."
                              % (target_ns, " and the NAS data is restored" if any(p.get("nfs_restore") for p in prepared) else "")}
         created = []                     # (kind, name, ns) dans l'ordre de création -> rollback inverse
-        failed_step = None
-        for p in prepared:  # hypervisorAttachedDiskUUIDs déjà renseigné dans la pré-passe ci-dessus
+        failed_step = dep_failed
+        for p in (prepared if failed_step is None else []):  # hypervisorAttachedDiskUUIDs déjà renseigné dans la pré-passe ci-dessus
             # Le PV cloné est TOUJOURS créé en Retain : une suppression ultérieure du PVC/PV
             # (nettoyage, échec partiel) ne doit jamais détruire le VG cloné via le CSI.
             p["pv"].setdefault("spec", {})["persistentVolumeReclaimPolicy"] = "Retain"
@@ -10067,8 +10084,9 @@ def action_clone_app(payload, log=None):
               **({"dr": dr, "from_backup": True, "backup": os.path.basename(backup_path or ""),
                   "storageclass": dr_sc or None} if from_backup else {}))
         return {"ok": ok_all,
-                "error": None if ok_all else ("Failure on %s — the objects created by this clone "
-                                              "were cleaned up (nothing is left half-created)." % failed_step),
+                "error": None if ok_all else ("Failure on %s — no PV/PVC/workload of this copy is left; the "
+                                              "target namespace and the dependencies already copied are kept "
+                                              "(fix the cause and run the copy again)." % failed_step),
                 "dry": dry, "log": log, "warnings": warnings,
                 "preview": preview,
                 "manifests_preview": json.dumps(cloned_workloads, indent=2) if dry else None}
@@ -11662,7 +11680,7 @@ HTML = r"""<!DOCTYPE html>
       <p class="sub">Optional: store the credentials entered (and the kubeconfigs of added clusters) in an <b>encrypted</b> vault
         (<code>hycu_secrets.enc</code>), protected by a <b>master passphrase</b> — never stored.
         By default nothing is written (RAM only), the safest choice.</p>
-      <label class="fld">Passphrase (≥ 8 characters)</label>
+      <label class="fld">Passphrase</label>
       <input type="password" id="vaultPass" autocomplete="off">
       <div style="margin-top:12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
         <button class="btn" id="vaultSave">Save (encrypt)</button>
@@ -13074,10 +13092,11 @@ $("#rsGo").onclick=async()=>{
        <ul class="pvc-list" style="margin-top:8px">${items}</ul>
        <button class="btn" id="rsReprotectBtn" style="margin-top:6px">Re-protect now in HYCU</button></div>`;
   }
-  $("#rsLog").innerHTML = head + renderPreflight(r.preflight) + lines + reprot;
+  const warn=(r.warnings||[]).length? `<div class="warnbox">⚠ ${r.warnings.map(esc).join("<br>")}</div>`: "";
+  $("#rsLog").innerHTML = head + warn + renderPreflight(r.preflight) + lines + reprot;
   const rb=$("#rsReprotectBtn"); if(rb) rb.onclick=()=>goReprotect($("#rsNs").value);
   // Re-protection HYCU à traiter: pas de bascule automatique (le bouton reste dans le journal).
-  if(!r.dry && r.ok && !r.aborted) rsFinish($("#rsNs").value, !!reprot, sess);
+  if(!r.dry && r.ok && !r.aborted) rsFinish($("#rsNs").value, !!reprot || !!warn, sess);
 };
 
 // --------- Vérification ---------

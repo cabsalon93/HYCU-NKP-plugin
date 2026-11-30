@@ -1343,10 +1343,11 @@ $("#rsGo").onclick=async()=>{
        <ul class="pvc-list" style="margin-top:8px">${items}</ul>
        <button class="btn" id="rsReprotectBtn" style="margin-top:6px">Re-protect now in HYCU</button></div>`;
   }
-  $("#rsLog").innerHTML = head + renderPreflight(r.preflight) + lines + reprot;
+  const warn=(r.warnings||[]).length? `<div class="warnbox">⚠ ${r.warnings.map(esc).join("<br>")}</div>`: "";
+  $("#rsLog").innerHTML = head + warn + renderPreflight(r.preflight) + lines + reprot;
   const rb=$("#rsReprotectBtn"); if(rb) rb.onclick=()=>goReprotect($("#rsNs").value);
   // Re-protection HYCU à traiter: pas de bascule automatique (le bouton reste dans le journal).
-  if(!r.dry && r.ok && !r.aborted) rsFinish($("#rsNs").value, !!reprot, sess);
+  if(!r.dry && r.ok && !r.aborted) rsFinish($("#rsNs").value, !!reprot || !!warn, sess);
 };
 
 // --------- Vérification ---------

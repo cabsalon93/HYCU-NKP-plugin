@@ -104,3 +104,16 @@ def test_container_mode_accepts_unchanged_locked_keys(H, monkeypatch):
     assert "allowed_hosts" not in H.USER_CONFIG and H.CONFIG["allowed_hosts"] == ["from-env.example"]
     ok2, err2 = H.save_config({"kubectl_path": "/usr/bin/kubectl"}, source="api")
     assert not ok2 and "read-only" in err2
+
+
+def test_vault_accepts_any_non_empty_passphrase(H):
+    # Aucune règle de longueur ou de complexité : seule une phrase vide est refusée.
+    H.SESSION_CREDS["hycu"] = {"host": "h", "user": "u", "password": "p"}
+    try:
+        assert not H.action_save_credentials({"passphrase": ""})["ok"]
+        r = H.action_save_credentials({"passphrase": "a"})
+        assert r["ok"], r
+        H.SESSION_CREDS.pop("hycu", None)
+        assert H.action_load_credentials({"passphrase": "a"})["ok"]
+    finally:
+        H.SESSION_CREDS.pop("hycu", None)

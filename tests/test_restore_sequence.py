@@ -320,3 +320,45 @@ def test_inplace_orchestrator_refuses_before_stopping_when_detach_unverifiable(H
     assert not res["ok"], res
     assert "get volumeattachments" in res["error"] and "not stopped" in res["error"], res["error"]
     assert read_state(H)["deployments"]["app"]["web"]["spec"]["replicas"] == 2, "application jamais arrêtée"
+
+
+def test_reclaim_policy_patch_failure_is_reported(H, monkeypatch):
+    # Restauration réussie, mais la politique d'origine ne peut pas être remise :
+    # le résultat reste ok, avec un avertissement explicite (le PV reste en Retain).
+    seed(H)
+    real = H.kubectl
+
+    def kubectl(args, *a, **kw):
+        if args[:3] == ["patch", "pv", "pv-new-1"] and "Delete" in " ".join(args):
+            return {"ok": False, "dry": False, "rc": 1, "cmd": " ".join(args), "stdout": "",
+                    "stderr": "forbidden", "label": kw.get("label", "")}
+        return real(args, *a, **kw)
+    monkeypatch.setattr(H, "kubectl", kubectl)
+    res = H._execute_restore_locked(dict(PAYLOAD))
+    assert res["ok"] and not res["aborted"], labels(res)
+    assert len(res["warnings"]) == 1 and "pv-new-1" in res["warnings"][0], res["warnings"]
+    assert "pv-new-2" not in res["warnings"][0]
+
+
+def test_clone_fails_when_a_dependency_is_refused(H, monkeypatch):
+    seed(H)
+    secret = {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "db", "namespace": "copie"},
+              "data": {"k": "dg=="}}
+    monkeypatch.setattr(H, "_referenced_objects",
+                        lambda w: {"secrets": {"db"}, "configmaps": set(), "serviceaccount": None})
+    monkeypatch.setattr(H, "_fetch_for_clone", lambda k, n, s, t: secret if k == "secret" else None)
+    monkeypatch.setattr(H, "_context_guard", lambda p: None)
+    real = H._apply_manifest
+
+    def apply(o, *a, **kw):
+        if o.get("kind") == "Secret":
+            return {"ok": False, "dry": False, "rc": 1, "cmd": "apply", "stdout": "",
+                    "stderr": "forbidden", "label": "Secret"}
+        return real(o, *a, **kw)
+    monkeypatch.setattr(H, "_apply_manifest", apply)
+    r = H.action_clone_app({"namespace": "app", "target_namespace": "copie", "dry": False,
+                            "items": [{"pvc": "data-1", "new_ref": VG_NEW1}, {"pvc": "data-2", "new_ref": VG_NEW2}]})
+    assert not r["ok"] and "Secret db" in (r.get("error") or ""), r.get("error")
+    st = read_state(H)
+    assert set(st["pvs"]) == {"pv-1", "pv-2"}, "aucun PV créé"
+    assert "copie" not in (st.get("deployments") or {}) or not st["deployments"]["copie"]
