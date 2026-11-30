@@ -12,8 +12,11 @@ FROM python:3.12-slim
 # (amd64 / arm64) ; checksum vérifié depuis le .sha256 officiel.
 ARG KUBECTL_VERSION=v1.33.13    # règle de skew ±1 mineur vs l'API server : à suivre avec vos clusters
 ARG TARGETARCH=amd64
+# apt-get upgrade : correctifs de sécurité Debian publiés après l'image de base (sinon
+# Trivy bloque sur des CVE déjà corrigées, ex. zlib1g).
 RUN set -eux; \
     apt-get update; \
+    apt-get upgrade -y --no-install-recommends; \
     apt-get install -y --no-install-recommends curl ca-certificates tzdata; \
     curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl"; \
     curl -fsSLo /tmp/kubectl.sha256 "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl.sha256"; \
